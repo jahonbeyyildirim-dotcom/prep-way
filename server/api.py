@@ -193,6 +193,7 @@ async def chat(req):
     level = str(form.get("level") or "boshlang'ich")[:40]
     topic = str(form.get("topic") or "free")[:20]
     text = str(form.get("text") or "").strip()[:500]
+    gender = "male" if form.get("voice") == "male" else "female"
     audio = await _read_audio(form)
     if not text and not audio:
         return jerr("Xabar bo'sh.")
@@ -201,14 +202,42 @@ async def chat(req):
         wav = None
         if audio:
             wav = await ai.to_wav(*audio)
-            text = await ai.transcribe(wav)
+            # Bitta chaqiruv: gapni matnga o'giradi va javob beradi (avval 2 ta ketma-ket chaqiruv edi)
+            res = await ai.chat_turn(history, "", level, topic, wav, want_transcript=True)
+            text = res.pop("transcript", "")
             if not text:
-                raise AIError("Ovozda gap eshitilmadi. Qayta urinib ko'ring.")
-        res = await ai.chat_turn(history, text, level, topic, wav)
+                text = await ai.transcribe(wav)      # zaxira: odatiy yo'l
+                if not text:
+                    raise AIError("Ovozda gap eshitilmadi. Qayta urinib ko'ring.")
+                res = await ai.chat_turn(history, text, level, topic, wav)
+        else:
+            res = await ai.chat_turn(history, text, level, topic, None)
+            res.pop("transcript", None)
     except Exception:
         await storage.give_back(uid, "ai")
         raise
+    await _prewarm_tts(uid, res.get("reply_ko", ""), gender)
     return web.json_response({"user_text": text, **res})
+
+
+async def _prewarm_tts(uid: int, text: str, gender: str):
+    """Ustoz javobini oldindan ovozlashtiradi: ilova /api/tts ni so'raganda tayyor (yoki yo'lda) bo'ladi."""
+    text = (text or "").strip()[:400]
+    if not text or not korean.only_hangul(text) or config.AI_FAKE:
+        return
+    if ai.tts_cache_path(text, gender).exists() or ai.tts_pending(text, gender):
+        return
+    if not await storage.take(uid, "tts"):          # ovoz limiti ham hisoblanadi (bir marta)
+        return
+
+    async def run():
+        try:
+            await ai.tts(text, gender)
+        except Exception:
+            await storage.give_back(uid, "tts")
+            log.warning("TTS oldindan tayyorlash bajarilmadi", exc_info=True)
+
+    asyncio.ensure_future(run())
 
 
 async def roleplay(req):
@@ -255,13 +284,16 @@ async def tts(req):
         return jerr("Faqat koreyscha matn ovozga aylantiriladi.")
     path = ai.tts_cache_path(text, gender)
     if not path.exists():
-        if not await storage.take(uid, "tts"):
-            return jerr("Bugungi ovoz limiti tugadi.", 429)
-        try:
+        if ai.tts_pending(text, gender):            # oldindan tayyorlanyapti (limit allaqachon hisoblangan)
             await ai.tts(text, gender)
-        except Exception:
-            await storage.give_back(uid, "tts")
-            raise
+        else:
+            if not await storage.take(uid, "tts"):
+                return jerr("Bugungi ovoz limiti tugadi.", 429)
+            try:
+                await ai.tts(text, gender)
+            except Exception:
+                await storage.give_back(uid, "tts")
+                raise
     return web.FileResponse(path, headers={"Content-Type": "audio/wav", "Cache-Control": "private, max-age=86400"})
 
 

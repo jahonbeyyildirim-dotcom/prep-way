@@ -294,10 +294,17 @@ TOPICS = {
 }
 
 
-async def chat_turn(history: list, user_text: str, level: str, topic: str, wav: bytes | None = None) -> dict:
-    """Suhbatning bir qadami: foydalanuvchi gapini baholaydi va keyingi gapni aytadi."""
+async def chat_turn(history: list, user_text: str, level: str, topic: str, wav: bytes | None = None,
+                    want_transcript: bool = False) -> dict:
+    """Suhbatning bir qadami: foydalanuvchi gapini baholaydi va keyingi gapni aytadi.
+
+    want_transcript=True: ovoz berilgan, matni yo'q — Gemini bitta chaqiruvda gapni ham matnga o'giradi
+    (natijada "transcript" kaliti bo'ladi). Bu alohida transcribe() chaqiruvini tejaydi (~1–2 soniya).
+    """
     if config.AI_FAKE:
-        return {"corrected_ko": user_text, "correction_uz": "",
+        if want_transcript:
+            user_text = "안녕하세요 저는 우즈베키스탄 사람이에요"
+        return {"transcript": user_text if want_transcript else "", "corrected_ko": user_text, "correction_uz": "",
                 "scores": {"grammar": 85, "vocabulary": 80, "pronunciation": 75 if wav else None},
                 "reply_ko": "반가워요! 한국어를 얼마나 공부했어요?", "reply_uz": "Tanishganimdan xursandman! Koreys tilini qancha vaqt o'qidingiz?",
                 "help_uz": ""}
@@ -308,8 +315,13 @@ async def chat_turn(history: list, user_text: str, level: str, topic: str, wav: 
     parts.append(
         f"Roleplay conversation practice. Topic: {TOPICS.get(topic, TOPICS['free'])}. Learner level: {level}.\n"
         f"Conversation so far:\n{hist or '(start of conversation)'}\n\n"
-        f"Learner's new message{' (spoken; audio attached, transcript below)' if wav else ''}: «{user_text}»\n\n"
-        "Do the following:\n"
+        + (f"Learner's new message{' (spoken; audio attached, transcript below)' if wav else ''}: «{user_text}»\n\n"
+           if not want_transcript else
+           "Learner's new message is SPOKEN (audio attached). First transcribe it into `transcript` EXACTLY as heard, in Hangul. "
+           "Do NOT correct grammar or pronunciation in the transcript: write what was actually said, even if wrong. "
+           "If nothing intelligible was said, set transcript to an empty string and leave the other fields empty. "
+           "Then treat the transcript as the learner's message.\n\n")
+        + "Do the following:\n"
         "1. If the learner wrote in Korean: give corrected_ko (natural, correct Korean; same as input if already "
         "correct) and correction_uz (what was wrong and why, in Uzbek; empty string if correct). "
         "Score grammar and vocabulary 0-100" + (", and pronunciation 0-100 from the audio" if wav else "") + ".\n"
@@ -317,12 +329,15 @@ async def chat_turn(history: list, user_text: str, level: str, topic: str, wav: 
         "(teach how to say it in Korean, with the Korean sentence) and set scores to null.\n"
         "3. reply_ko: your next line in the roleplay — 1–3 short sentences matching the learner's level, "
         "usually ending with a question to keep the conversation going. reply_uz: its Uzbek translation.\n"
-        'Shape: {"corrected_ko": "", "correction_uz": "", "scores": {"grammar": 0, "vocabulary": 0, '
-        '"pronunciation": null}, "help_uz": "", "reply_ko": "", "reply_uz": ""}'
+        + ('Shape: {"transcript": "", "corrected_ko": "", "correction_uz": "", "scores": {"grammar": 0, "vocabulary": 0, '
+           if want_transcript else
+           'Shape: {"corrected_ko": "", "correction_uz": "", "scores": {"grammar": 0, "vocabulary": 0, ')
+        + '"pronunciation": null}, "help_uz": "", "reply_ko": "", "reply_uz": ""}'
     )
     data = await _json_call(parts, temperature=0.6)
     sc = data.get("scores") or {}
     return {
+        "transcript": str(data.get("transcript", "")).strip() if want_transcript else "",
         "corrected_ko": str(data.get("corrected_ko", "")),
         "correction_uz": str(data.get("correction_uz", "")),
         "scores": {"grammar": _clamp(sc.get("grammar")), "vocabulary": _clamp(sc.get("vocabulary")),
@@ -577,8 +592,29 @@ def tts_cache_path(text: str, gender: str | None = None) -> Path:
     return TTS_DIR / f"{h}.wav"
 
 
+_tts_inflight: dict[Path, asyncio.Task] = {}
+
+
+def tts_pending(text: str, gender: str | None = None) -> bool:
+    """Shu matn hozir (oldindan) ovozlashtirilyaptimi?"""
+    return tts_cache_path(text.strip()[:400], gender) in _tts_inflight
+
+
 async def tts(text: str, gender: str | None = None) -> bytes:
-    """Koreyscha matnni Komiko ovozida (ayol/erkak) WAV ga aylantiradi. Natija keshlanadi."""
+    """Koreyscha matnni Komiko ovozida (ayol/erkak) WAV ga aylantiradi. Natija keshlanadi.
+    Bir xil matn uchun bir vaqtda kelgan so'rovlar bitta Gemini chaqiruviga birlashtiriladi."""
+    path = tts_cache_path(text.strip()[:400], gender)
+    if path.exists():
+        return path.read_bytes()
+    task = _tts_inflight.get(path)
+    if task is None:
+        task = asyncio.ensure_future(_tts_make(text, gender))
+        _tts_inflight[path] = task
+        task.add_done_callback(lambda _t, p=path: _tts_inflight.pop(p, None))
+    return await asyncio.shield(task)
+
+
+async def _tts_make(text: str, gender: str | None = None) -> bytes:
     text = text.strip()[:400]
     path = tts_cache_path(text, gender)
     vname = voice_name(gender)

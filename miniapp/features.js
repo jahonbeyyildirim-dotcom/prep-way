@@ -314,7 +314,7 @@
   });
 
   function sendChat(text, audio) {
-    if (ch.busy || !needServer(null)) return;
+    if (ch.busy || !needServer(null)) return Promise.resolve();
     // «X nima degani?» kabi savollarga javob to'g'ridan-to'g'ri lug'atdan (AI limiti sarflanmaydi)
     var dq = text && window.PWDict ? PWDict.answer(text) : null;
     if (dq) {
@@ -327,19 +327,20 @@
         var el = document.getElementById(wid); if (el) PWDict.bind(el);
         if (r.entries && r.entries[0]) H.speak(r.entries[0].ko);
       }).catch(function (e) { var w = document.getElementById(wid); if (w) w.remove(); addHTML(errBox(e.message)); });
-      return;
+      return Promise.resolve();
     }
-    ch.busy = true;
+    ch.busy = true; ch.lastErr = ""; ch.speakP = null;
     var fd = new FormData();
     fd.append("history", JSON.stringify(ch.history.slice(-10)));
     fd.append("topic", ch.topic);
     fd.append("level", window.PWLevel ? PWLevel.chat() : "boshlang'ich yoki o'rta (javoblariga qarab moslang)");
+    fd.append("voice", (window.Komiko && Komiko.Profile && Komiko.Profile.voice()) || "female");  // server javobni oldindan ovozlashtiradi
     if (audio) fd.append("audio", audio.blob, "rec" + audio.ext);
     else { fd.append("text", text); addHTML('<div class="bub me ko">' + esc(text) + '</div>'); }
     var waitId = "w" + Date.now();
     addHTML('<div class="bub ai" id="' + waitId + '"><span class="spin"></span></div>');
     $("chSend").disabled = true;
-    H.api("/api/chat", { body: fd }).then(function (r) {
+    return H.api("/api/chat", { body: fd }).then(function (r) {
       var w = document.getElementById(waitId); if (w) w.remove();
       if (audio) addHTML('<div class="bub me ko">🎙️ ' + esc(r.user_text) + '</div>');
       if (r.help_uz) {
@@ -361,12 +362,13 @@
       if (r.reply_ko) {
         addHTML(aiBubble(r.reply_ko, r.reply_uz));
         ch.history.push({ role: "ai", ko: r.reply_ko });
-        H.speak(r.reply_ko);
+        ch.speakP = H.speak(r.reply_ko);
       }
     }).catch(function (e) {
       var w = document.getElementById(waitId); if (w) w.remove();
+      ch.lastErr = String(e && e.message || e || "x");
       addHTML(errBox(e.message));
-    }).then(function () { ch.busy = false; $("chSend").disabled = false; });
+    }).then(function () { ch.busy = false; $("chSend").disabled = false; return ch.speakP; });  // ustoz gapirib bo'lguncha kutadi
   }
   $("chSend").onclick = function () {
     var v = $("chText").value.trim();
@@ -381,9 +383,91 @@
     var iv = setInterval(function () { if (!ch.busy) { clearInterval(iv); setBusy(btn, false); } }, 300);
   });
 
+
+  // =====================================================================
+  // QO'NG'IROQ REJIMI: qo'lsiz suhbat (jimlikni o'zi sezadi, navbat bilan gaplashadi)
+  // Tsikl: tinglash (mikrofon yoqiq) → jimlik → yuborish → Komiko gapiradi (mikrofon o'chiq) → yana tinglash
+  // =====================================================================
+  var Call = { on: false, quiet: 0 };
+  var VAD = { calibMs: 400, minSpeechMs: 350, endSilenceMs: 1300, waitMs: 15000, maxMs: 25000 };
+
+  function callStatus(t) { var el = $("chCallState"); el.hidden = !t; el.textContent = t || ""; }
+
+  // Bitta navbatni tinglaydi: gap boshlanib, 1.3 soniya jim bo'lsa to'xtaydi. Natija: audio yoki null (hech kim gapirmadi)
+  function callListen() {
+    return recStart().then(function () {
+      return new Promise(function (resolve) {
+        var AC = window.AudioContext || window.webkitAudioContext, ctx = null, an = null, buf = null;
+        try { ctx = new AC(); var src = ctx.createMediaStreamSource(Rec.stream); an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an); buf = new Float32Array(an.fftSize); } catch (e) { ctx = null; }
+        var t0 = Date.now(), speechAt = 0, lastVoice = 0, noise = 0.01, calib = [], done = false;
+        function finish(ok) {
+          if (done) return; done = true; clearInterval(iv);
+          try { ctx && ctx.close(); } catch (e) {}
+          recStop().then(function (a) { resolve(ok && a && a.secs >= 0.8 ? a : null); });
+        }
+        var iv = setInterval(function () {
+          if (!Call.on) return finish(false);
+          var now = Date.now();
+          if (!an) { if (now - t0 > 6000) finish(true); return; }      // VAD ishlamasa: 6 soniyalik oyna
+          an.getFloatTimeDomainData(buf);
+          var s = 0; for (var i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+          var rms = Math.sqrt(s / buf.length);
+          if (now - t0 < VAD.calibMs) { calib.push(rms); noise = Math.max(0.008, calib.reduce(function (a, b) { return a + b; }, 0) / calib.length); return; }
+          if (rms > Math.max(0.02, noise * 3)) { if (!speechAt) speechAt = now; lastVoice = now; }
+          if (speechAt && now - lastVoice > VAD.endSilenceMs && lastVoice - speechAt > VAD.minSpeechMs) finish(true);
+          else if (!speechAt && now - t0 > VAD.waitMs) finish(false);
+          else if (speechAt && now - speechAt > VAD.maxMs) finish(true);
+        }, 80);
+      });
+    });
+  }
+
+  function callLoop() {
+    if (!Call.on) return;
+    callStatus("🎙️ Tinglayapman… gapiring");
+    callListen().then(function (a) {
+      if (!Call.on) return;
+      if (!a) {
+        if (++Call.quiet >= 2) { endCall("Jimlik uchun qo'ng'iroq tugadi. Qayta boshlash uchun 📞 ni bosing."); return; }
+        return callLoop();
+      }
+      Call.quiet = 0;
+      callStatus("⏳ Komiko o'ylayapti…");
+      return sendChat(null, a).then(function () {
+        if (!Call.on) return;
+        if (/limit/i.test(ch.lastErr || "")) { endCall("Bugungi limit tugadi."); return; }
+        callLoop();
+      });
+    }).catch(function (e) { endCall(); micFallback(e); });
+  }
+
+  function startCall() {
+    if (!needServer(null)) return;
+    if (Rec.active) recCancel();
+    $("micFallback").hidden = true;
+    Call.on = true; Call.quiet = 0;
+    $("chCall").classList.add("rec"); $("chCall").textContent = "📵";
+    $("chMic").disabled = true;
+    H.haptic("impact", "light");
+    if (!ch.started) startChat();
+    callLoop();
+  }
+  function endCall(msg) {
+    if (!Call.on && !msg) return;
+    Call.on = false;
+    if (Rec.active) recCancel();
+    try { window.Komiko && Komiko.stop(); } catch (e) {}
+    $("chCall").classList.remove("rec"); $("chCall").textContent = "📞";
+    $("chMic").disabled = false;
+    callStatus(msg || "");
+    if (msg) setTimeout(function () { if (!Call.on) callStatus(""); }, 6000);
+  }
+  $("chCall").onclick = function () { if (Call.on) endCall(); else startCall(); };
+  document.addEventListener("visibilitychange", function () { if (document.hidden) endCall(); });
+
   $("spSeg").querySelectorAll("button").forEach(function (b) {
     b.onclick = function () {
-      recCancel();
+      endCall(); recCancel();
       $("spSeg").querySelectorAll("button").forEach(function (x) { x.classList.toggle("on", x === b); });
       var chat = b.dataset.m === "chat";
       $("spPron").hidden = chat; $("spChat").hidden = !chat;
