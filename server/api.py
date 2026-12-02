@@ -220,6 +220,9 @@ async def chat(req):
     return web.json_response({"user_text": text, **res})
 
 
+_bg_tasks: set = set()
+
+
 async def _prewarm_tts(uid: int, text: str, gender: str):
     """Ustoz javobini oldindan ovozlashtiradi: ilova /api/tts ni so'raganda tayyor (yoki yo'lda) bo'ladi."""
     text = (text or "").strip()[:400]
@@ -237,7 +240,9 @@ async def _prewarm_tts(uid: int, text: str, gender: str):
             await storage.give_back(uid, "tts")
             log.warning("TTS oldindan tayyorlash bajarilmadi", exc_info=True)
 
-    asyncio.ensure_future(run())
+    t = asyncio.ensure_future(run())
+    _bg_tasks.add(t)                       # havola saqlanmasa, fon vazifasi o'rtasida yo'qolib ketishi mumkin
+    t.add_done_callback(_bg_tasks.discard)
 
 
 async def roleplay(req):

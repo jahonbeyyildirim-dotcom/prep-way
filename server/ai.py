@@ -317,7 +317,9 @@ async def chat_turn(history: list, user_text: str, level: str, topic: str, wav: 
         f"Conversation so far:\n{hist or '(start of conversation)'}\n\n"
         + (f"Learner's new message{' (spoken; audio attached, transcript below)' if wav else ''}: «{user_text}»\n\n"
            if not want_transcript else
-           "Learner's new message is SPOKEN (audio attached). First transcribe it into `transcript` EXACTLY as heard, in Hangul. "
+           "Learner's new message is SPOKEN (audio attached). First transcribe it into `transcript` EXACTLY as heard. Korean must be written in Hangul; "
+           "if the learner speaks Uzbek (Latin script), Russian or English (e.g. asking how to say something), "
+           "transcribe it in that language. "
            "Do NOT correct grammar or pronunciation in the transcript: write what was actually said, even if wrong. "
            "If nothing intelligible was said, set transcript to an empty string and leave the other fields empty. "
            "Then treat the transcript as the learner's message.\n\n")
@@ -610,7 +612,8 @@ async def tts(text: str, gender: str | None = None) -> bytes:
     if task is None:
         task = asyncio.ensure_future(_tts_make(text, gender))
         _tts_inflight[path] = task
-        task.add_done_callback(lambda _t, p=path: _tts_inflight.pop(p, None))
+        # tugagach ro'yxatdan chiqariladi; xato hech kim kutmagan bo'lsa ham "retrieved" bo'ladi
+        task.add_done_callback(lambda t, p=path: (_tts_inflight.pop(p, None), t.cancelled() or t.exception()))
     return await asyncio.shield(task)
 
 

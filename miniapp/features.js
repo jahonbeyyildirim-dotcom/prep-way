@@ -368,7 +368,11 @@
       var w = document.getElementById(waitId); if (w) w.remove();
       ch.lastErr = String(e && e.message || e || "x");
       addHTML(errBox(e.message));
-    }).then(function () { ch.busy = false; $("chSend").disabled = false; return ch.speakP; });  // ustoz gapirib bo'lguncha kutadi
+    }).then(function () {
+      ch.busy = false; $("chSend").disabled = false;
+      // ustoz gapirib bo'lguncha kutadi (lekin 45 soniyadan oshmaydi: audio osilib qolsa, qo'ng'iroq qotib qolmasin)
+      return ch.speakP ? Promise.race([ch.speakP, new Promise(function (r) { setTimeout(r, 45000); })]).catch(function () {}) : null;
+    });
   }
   $("chSend").onclick = function () {
     var v = $("chText").value.trim();
@@ -388,21 +392,24 @@
   // QO'NG'IROQ REJIMI: qo'lsiz suhbat (jimlikni o'zi sezadi, navbat bilan gaplashadi)
   // Tsikl: tinglash (mikrofon yoqiq) → jimlik → yuborish → Komiko gapiradi (mikrofon o'chiq) → yana tinglash
   // =====================================================================
-  var Call = { on: false, quiet: 0 };
-  var VAD = { calibMs: 400, minSpeechMs: 350, endSilenceMs: 1300, waitMs: 15000, maxMs: 25000 };
+  var Call = { on: false, quiet: 0, fails: 0, ctx: null };
+  var VAD = { calibMs: 400, minSpeechMs: 250, endSilenceMs: 1300, waitMs: 15000, maxMs: 25000, speakCapMs: 45000, gapMs: 300 };
 
   function callStatus(t) { var el = $("chCallState"); el.hidden = !t; el.textContent = t || ""; }
+  function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   // Bitta navbatni tinglaydi: gap boshlanib, 1.3 soniya jim bo'lsa to'xtaydi. Natija: audio yoki null (hech kim gapirmadi)
   function callListen() {
     return recStart().then(function () {
       return new Promise(function (resolve) {
-        var AC = window.AudioContext || window.webkitAudioContext, ctx = null, an = null, buf = null;
-        try { ctx = new AC(); var src = ctx.createMediaStreamSource(Rec.stream); an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an); buf = new Float32Array(an.fftSize); } catch (e) { ctx = null; }
+        var ctx = Call.ctx, an = null, buf = null;
+        try {
+          if (ctx) { if (ctx.state === "suspended") ctx.resume(); an = ctx.createAnalyser(); an.fftSize = 1024; ctx.createMediaStreamSource(Rec.stream).connect(an); buf = new Float32Array(an.fftSize); }
+        } catch (e) { an = null; }
         var t0 = Date.now(), speechAt = 0, lastVoice = 0, noise = 0.01, calib = [], done = false;
         function finish(ok) {
           if (done) return; done = true; clearInterval(iv);
-          try { ctx && ctx.close(); } catch (e) {}
+          try { an && an.disconnect(); } catch (e) {}
           recStop().then(function (a) { resolve(ok && a && a.secs >= 0.8 ? a : null); });
         }
         var iv = setInterval(function () {
@@ -412,10 +419,16 @@
           an.getFloatTimeDomainData(buf);
           var s = 0; for (var i = 0; i < buf.length; i++) s += buf[i] * buf[i];
           var rms = Math.sqrt(s / buf.length);
-          if (now - t0 < VAD.calibMs) { calib.push(rms); noise = Math.max(0.008, calib.reduce(function (a, b) { return a + b; }, 0) / calib.length); return; }
+          if (now - t0 < VAD.calibMs) {          // atrofdagi shovqin; foydalanuvchi darhol gapirsa, chegara oshib ketmasin
+            calib.push(rms);
+            noise = Math.min(0.03, Math.max(0.008, calib.reduce(function (a, b) { return a + b; }, 0) / calib.length));
+            return;
+          }
           if (rms > Math.max(0.02, noise * 3)) { if (!speechAt) speechAt = now; lastVoice = now; }
-          if (speechAt && now - lastVoice > VAD.endSilenceMs && lastVoice - speechAt > VAD.minSpeechMs) finish(true);
-          else if (!speechAt && now - t0 > VAD.waitMs) finish(false);
+          if (speechAt && now - lastVoice > VAD.endSilenceMs) {
+            if (lastVoice - speechAt >= VAD.minSpeechMs) finish(true);
+            else speechAt = 0;                   // qisqa shovqin (yo'tal, taqillash): gap deb hisoblanmaydi
+          } else if (!speechAt && now - t0 > VAD.waitMs) finish(false);
           else if (speechAt && now - speechAt > VAD.maxMs) finish(true);
         }, 80);
       });
@@ -425,7 +438,7 @@
   function callLoop() {
     if (!Call.on) return;
     callStatus("🎙️ Tinglayapman… gapiring");
-    callListen().then(function (a) {
+    wait(VAD.gapMs).then(function () { return Call.on ? callListen() : null; }).then(function (a) {
       if (!Call.on) return;
       if (!a) {
         if (++Call.quiet >= 2) { endCall("Jimlik uchun qo'ng'iroq tugadi. Qayta boshlash uchun 📞 ni bosing."); return; }
@@ -435,7 +448,12 @@
       callStatus("⏳ Komiko o'ylayapti…");
       return sendChat(null, a).then(function () {
         if (!Call.on) return;
-        if (/limit/i.test(ch.lastErr || "")) { endCall("Bugungi limit tugadi."); return; }
+        if (/Bugungi.*limit/i.test(ch.lastErr || "")) { endCall("Bugungi limit tugadi."); return; }
+        if (/eshitilmadi|qisqa/i.test(ch.lastErr || "")) {               // shovqin yoki jimlik: 2 martadan keyin to'xtaymiz
+          if (++Call.quiet >= 2) { endCall("Gap eshitilmadi. Qayta boshlash uchun 📞 ni bosing."); return; }
+        } else if (ch.lastErr) {                                          // server/tarmoq xatosi: ketma-ket 3 martadan keyin to'xtaymiz
+          if (++Call.fails >= 3) { endCall("Server bilan aloqa uzildi. Birozdan keyin 📞 ni qayta bosing."); return; }
+        } else Call.fails = 0;
         callLoop();
       });
     }).catch(function (e) { endCall(); micFallback(e); });
@@ -445,7 +463,9 @@
     if (!needServer(null)) return;
     if (Rec.active) recCancel();
     $("micFallback").hidden = true;
-    Call.on = true; Call.quiet = 0;
+    Call.on = true; Call.quiet = 0; Call.fails = 0;
+    // AudioContext foydalanuvchi bosgan paytda yaratiladi (telefonlarda keyinroq yaratilsa, "uxlab" qoladi)
+    try { var AC = window.AudioContext || window.webkitAudioContext; Call.ctx = AC ? new AC() : null; if (Call.ctx && Call.ctx.resume) Call.ctx.resume(); } catch (e) { Call.ctx = null; }
     $("chCall").classList.add("rec"); $("chCall").textContent = "📵";
     $("chMic").disabled = true;
     H.haptic("impact", "light");
@@ -457,6 +477,8 @@
     Call.on = false;
     if (Rec.active) recCancel();
     try { window.Komiko && Komiko.stop(); } catch (e) {}
+    try { Call.ctx && Call.ctx.close(); } catch (e) {}
+    Call.ctx = null;
     $("chCall").classList.remove("rec"); $("chCall").textContent = "📞";
     $("chMic").disabled = false;
     callStatus(msg || "");
@@ -654,6 +676,7 @@
   };
   H.onLeave = function (v) {
     if (v === "speak") {
+      endCall();
       recCancel();
       ["spMic", "chMic"].forEach(function (id) { var b = $(id); if (!b.dataset.busy) { b.classList.remove("rec"); b.textContent = "🎙️"; } });
     }
